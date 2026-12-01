@@ -1,4 +1,7 @@
-// fën caja v3.7.0 · código
+// fën caja v3.8.0 · código
+// v3.8.0: al vender un café, botones de leche (la vegetal con recargo) y de syrups (con recargo) bajo la línea del pedido, en vez
+//         del selector de leche. Cada toque a un café abre su propia línea. Lo elegido sale en la comanda y se guarda en la venta.
+//         Todo viene de config/tiposLeche (la misma lectura de siempre), que arma Sistema Fën v0.140.0.
 // v3.7.0: con Efectivo, "¿Con cuánto paga?" (escrito o con un toque al billete) y el vuelto. Solo ayuda: no se guarda.
 // v3.6.1: el correo del cierre agrupa "Sin stock" por área (CierreCaja.gs v1.2.0); etiqueta.js v1.3.0 (Bluetooth más firme)
 // v3.6.0: el equipo marcado "Este equipo imprime el sobre en la impresora de etiquetas" (la tablet de Ainavillo) imprime la etiqueta
@@ -555,6 +558,12 @@ const AREAS_CAJA = [
 ];
 let AREAS = [...AREAS_CAJA, { id: SIN_AREA, nombre: 'Sin área', emoji: '' }];
 let TIPOS_LECHE = ['Entera', 'Descremada', 'Sin lactosa', 'Entera sin lactosa']; // default hasta cargar desde Firestore
+// v3.8.0 · De config/tiposLeche (lo arma Sistema Fën → Configuración y Producción → Recetas): recargo por leche, syrups que se
+// ofrecen, precio de cada syrup y qué productos de Cafetería llevan leche. Sin conLeche (ficha vieja), todos los cafés muestran leche.
+let LECHE_EXTRA = {};      // { 'Vegetal': 600 }
+let SYRUPS = [];           // ['Syrup chai', 'Syrup lavanda', …]
+let PRECIO_SYRUP = 0;
+let CON_LECHE = null;      // Set de IDs de productos de la caja, o null
 let MOTIVOS_MERMA = ['Llegó dañado', 'Se cayó', 'Vencido / pasado de fecha', 'Error de producción', 'Quemado', 'Otro']; // default hasta cargar desde Firestore
 
 async function cargarMotivosMerma() {
@@ -573,6 +582,11 @@ async function cargarTiposLeche() {
     const snap = await getDoc(doc(db, 'config', 'tiposLeche'));
     if (snap.exists() && Array.isArray(snap.data().lista) && snap.data().lista.length > 0) {
       TIPOS_LECHE = snap.data().lista;
+      const d = snap.data();
+      LECHE_EXTRA = (d.extras && typeof d.extras === 'object') ? d.extras : {};
+      SYRUPS = Array.isArray(d.syrups) ? d.syrups.map(x => (x && typeof x === 'object') ? String(x.nombre || '') : String(x || '')).filter(Boolean) : [];
+      PRECIO_SYRUP = Math.max(0, Math.round(Number(d.precioSyrup) || 0));
+      CON_LECHE = Array.isArray(d.conLeche) ? new Set(d.conLeche) : null;
     } else {
       // Primera vez: sembrar con los valores por defecto
       await setDoc(doc(db, 'config', 'tiposLeche'), { lista: TIPOS_LECHE });
@@ -1369,7 +1383,8 @@ function datosMesaActual() {
     id: l.id, nombre: l.nombre, precio: l.precio, cantidad: l.cantidad,
     totalBruto: l.totalBruto, descTipo: l.descTipo, descVal: l.descVal,
     descMonto: l.descMonto, total: l.total, categoriaStock: l.categoriaStock, loteFecha: l.loteFecha || '',
-    clienteNombre: l.clienteNombre || '', tipoLeche: l.tipoLeche || '', nota: l.nota || ''
+    clienteNombre: l.clienteNombre || '', tipoLeche: l.tipoLeche || '', nota: l.nota || '',
+    ...(l.precioBase != null ? { precioBase: l.precioBase, syrups: l.syrups || [], recargo: l.recargo || 0 } : {})
   }));
   return { lineas: lineasPlano, subtotal, descuento, total };
 }
@@ -1384,6 +1399,46 @@ function persistirMesa(ajustes) {
 // ═══════════════════════════
 // PEDIDO
 // ═══════════════════════════
+// v3.8.0 · Cafés: leche y syrups en la línea del pedido
+function esCafeProd(prod) { return !!prod && normalizarArea(prod.area) === 'CAF'; }
+function llevaLeche(prod) { return esCafeProd(prod) && (CON_LECHE ? CON_LECHE.has(prod.id) : true); }
+const recargoLeche = t => Math.max(0, Math.round(Number(LECHE_EXTRA[t]) || 0));
+// Precio de la línea = precio del producto + recargos (leche y syrups). Recalcula total y descuento.
+function aplicarRecargos(l) {
+  if (l.precioBase == null) l.precioBase = l.precio;
+  const extra = recargoLeche(l.tipoLeche) + (Array.isArray(l.syrups) ? l.syrups.length : 0) * PRECIO_SYRUP;
+  l.recargo = extra;
+  l.precio = l.precioBase + extra;
+  l.totalBruto = l.cantidad * l.precio;
+  calcularDescLinea(l);
+}
+function textoExtras(l) {
+  return [l.tipoLeche, ...(Array.isArray(l.syrups) ? l.syrups : [])].filter(Boolean);
+}
+window.elegirLeche = function(i, k) {
+  const l = pedidoLineas[i], t = TIPOS_LECHE[k]; if (!l || !t) return;
+  l.tipoLeche = l.tipoLeche === t ? '' : t;
+  aplicarRecargos(l); renderPedido();
+  if (modoVenta === 'mesa-detail') persistirMesa();
+};
+window.elegirSyrup = function(i, k) {
+  const l = pedidoLineas[i], t = SYRUPS[k]; if (!l || !t) return;
+  const xs = Array.isArray(l.syrups) ? l.syrups.slice() : [];
+  const j = xs.indexOf(t); if (j >= 0) xs.splice(j, 1); else xs.push(t);
+  l.syrups = xs;
+  aplicarRecargos(l); renderPedido();
+  if (modoVenta === 'mesa-detail') persistirMesa();
+};
+function opcionesCafeHtml(l, i, prod) {
+  if (!esCafeProd(prod)) return '';
+  const pesos = n => '$' + Number(n).toLocaleString('es-CL');
+  const boton = (fn, k, t, activo, recargo) => `<button type="button" class="opc-cafe${activo ? ' activo' : ''}" aria-pressed="${activo}" onclick="${fn}(${i}, ${k})">${escHtml(t)}${recargo ? `<span class="opc-recargo">+${pesos(recargo)}</span>` : ''}</button>`;
+  const leches = llevaLeche(prod) ? `<div class="opc-titulo">Leche</div><div class="opc-fila">${TIPOS_LECHE.map((t, k) => boton('elegirLeche', k, t, l.tipoLeche === t, recargoLeche(t))).join('')}</div>` : '';
+  const syr = Array.isArray(l.syrups) ? l.syrups : [];
+  const syrups = SYRUPS.length ? `<div class="opc-titulo">Syrup extra</div><div class="opc-fila">${SYRUPS.map((t, k) => boton('elegirSyrup', k, t, syr.includes(t), PRECIO_SYRUP)).join('')}</div>` : '';
+  return (leches || syrups) ? `<div class="opc-cafe-wrap">${leches}${syrups}</div>` : '';
+}
+
 window.agregarAlPedido = function(id) {
   if (!cajaId) { alert('Debes abrir la caja antes de realizar ventas'); return; }
   const prod = productos.find(p => p.id === id);
@@ -1435,7 +1490,8 @@ window.agregarAlPedidoConLote = function(id, loteFecha) {
 
   const precio = getPrecioProducto(prod, categoriaStockActiva);
   // Buscar línea existente del mismo producto, misma categoría Y mismo lote
-  const existente = pedidoLineas.find(l => l.id === id && l.categoriaStock === categoriaStockActiva && (l.loteFecha || '') === (loteFecha || ''));
+  // v3.8.0: cada toque a un café abre su propia línea (para elegir su leche y syrups); el "+" de la línea suma otro igual
+  const existente = esCafeProd(prod) ? null : pedidoLineas.find(l => l.id === id && l.categoriaStock === categoriaStockActiva && (l.loteFecha || '') === (loteFecha || ''));
   if (existente) {
     existente.cantidad++;
     existente.totalBruto = existente.cantidad * existente.precio;
@@ -1445,7 +1501,8 @@ window.agregarAlPedidoConLote = function(id, loteFecha) {
       id, nombre: prod.nombre, precio, cantidad: 1,
       totalBruto: precio, descTipo: 'peso', descVal: 0, descMonto: 0, total: precio,
       categoriaStock: categoriaStockActiva, loteFecha: loteFecha || '',
-      clienteNombre: '', tipoLeche: '', nota: ''
+      clienteNombre: '', tipoLeche: '', nota: '',
+      ...(esCafeProd(prod) ? { precioBase: precio, syrups: [], recargo: 0 } : {})
     });
   }
   renderPedido();
@@ -1484,14 +1541,13 @@ function renderPedido() {
   card.style.display = 'block';
   document.getElementById('lineasPedido').innerHTML = pedidoLineas.map((l, i) => {
     const prod = productos.find(p => p.id === l.id);
-    const esCafe = prod && normalizarArea(prod.area) === 'CAF';
-    const tieneNota = l.clienteNombre || l.tipoLeche || l.nota;
+    const tieneNota = l.clienteNombre || l.nota;   // v3.8.0: la leche ya no va en la nota
     return `
     <div class="linea-pedido-wrap">
       <div class="linea-pedido">
         <div>
           <div class="linea-prod-nombre">${l.nombre}</div>
-          <div class="linea-prod-precio">$${parseInt(l.precio).toLocaleString('es-CL')} c/u <span class="cat-badge cat-${l.categoriaStock||'hoy'}">${l.loteFecha ? `UO ${keyToFechaCL(l.loteFecha).slice(0,5)}` : (({hoy:'Hoy',ayer:'Ayer',antesayer:'Ant.',cuartoDia:'4to',ultimaOferta:'Últ.'})[l.categoriaStock||'hoy'] || l.categoriaStock)}</span></div>
+          <div class="linea-prod-precio">$${parseInt(l.precio).toLocaleString('es-CL')} c/u${l.recargo ? ` <span class="opc-detalle">(${'$' + parseInt(l.precioBase).toLocaleString('es-CL')} + $${parseInt(l.recargo).toLocaleString('es-CL')})</span>` : ''} <span class="cat-badge cat-${l.categoriaStock||'hoy'}">${l.loteFecha ? `UO ${keyToFechaCL(l.loteFecha).slice(0,5)}` : (({hoy:'Hoy',ayer:'Ayer',antesayer:'Ant.',cuartoDia:'4to',ultimaOferta:'Últ.'})[l.categoriaStock||'hoy'] || l.categoriaStock)}</span></div>
         </div>
         <div class="qty-control">
           <button class="qty-btn" onclick="cambiarQty(${i}, -1)">−</button>
@@ -1501,6 +1557,7 @@ function renderPedido() {
         <div class="linea-total">$${parseInt(l.totalBruto).toLocaleString('es-CL')}</div>
         <button class="btn-remove-linea" onclick="eliminarLinea(${i})">×</button>
       </div>
+      ${opcionesCafeHtml(l, i, prod)}
       <div class="linea-desc-row">
         <span class="linea-desc-label">Desc:</span>
         <input class="linea-desc-input" type="number" min="0" value="${l.descVal || ''}" placeholder="0"
@@ -1521,11 +1578,6 @@ function renderPedido() {
       <div class="linea-nota-panel" id="notaPanel-${i}" style="display:${tieneNota ? '' : 'none'};margin-top:6px;padding:8px;background:#f7f9fc;border-radius:8px;display:flex;flex-direction:column;gap:6px">
         <input type="text" placeholder="Nombre cliente (opcional)" value="${l.clienteNombre || ''}"
                oninput="cambiarNotaLinea(${i}, 'clienteNombre', this.value)" style="font-size:12px;padding:5px 8px;border:1px solid #ddd;border-radius:6px"/>
-        ${esCafe ? `
-        <select onchange="cambiarNotaLinea(${i}, 'tipoLeche', this.value)" style="font-size:12px;padding:5px 8px;border:1px solid #ddd;border-radius:6px">
-          <option value="">Tipo de leche (opcional)...</option>
-          ${TIPOS_LECHE.map(t => `<option value="${t}" ${l.tipoLeche === t ? 'selected' : ''}>${t}</option>`).join('')}
-        </select>` : ''}
         <input type="text" placeholder="Nota adicional (a mano)" value="${l.nota || ''}"
                oninput="cambiarNotaLinea(${i}, 'nota', this.value)" style="font-size:12px;padding:5px 8px;border:1px solid #ddd;border-radius:6px"/>
       </div>
@@ -1548,7 +1600,7 @@ window.cambiarNotaLinea = function(i, campo, valor) {
   const btn = document.getElementById(`notaBtn-${i}`);
   if (btn) {
     const l = pedidoLineas[i];
-    btn.textContent = (l.clienteNombre || l.tipoLeche || l.nota) ? 'Nota ✓' : '+ Nota';
+    btn.textContent = (l.clienteNombre || l.nota) ? 'Nota ✓' : '+ Nota';
   }
   if (modoVenta === 'mesa-detail') persistirMesa();
 };
@@ -2361,7 +2413,7 @@ async function marcarProductosConVenta(lineas) {
 // tarjeta se vendió y de qué lotes salió, sin lecturas ni escrituras nuevas.
 // Si el stock no se puede leer (por ejemplo, sin conexión), la venta sigue exactamente
 // como en la v2.1.1 (la línea guarda la tarjeta, pero no los lotes).
-const CAJA_VERSION = '3.7.0';
+const CAJA_VERSION = '3.8.0';
 function horaAgotadoCaja(ts) {
   const d = ts && ts.toDate ? ts.toDate() : new Date();
   return d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -2486,6 +2538,7 @@ window.registrarVenta = async function() {
       totalBruto: l.totalBruto, descTipo: l.descTipo, descVal: l.descVal,
       descMonto: l.descMonto, total: l.total, loteFecha: l.loteFecha || '',
       clienteNombre: l.clienteNombre || '', tipoLeche: l.tipoLeche || '', nota: l.nota || '',
+      ...(l.precioBase != null ? { precioBase: l.precioBase, syrups: l.syrups || [], recargo: l.recargo || 0 } : {}),   // v3.8.0
       ...fotoProductoCaja(l.id) // v2.3.0: la foto de la venta
     })),
     subtotal, descuento, total,
@@ -2625,6 +2678,7 @@ window.cerrarYCobrarMesa = async function() {
       totalBruto: l.totalBruto, descTipo: l.descTipo, descVal: l.descVal,
       descMonto: l.descMonto, total: l.total, loteFecha: l.loteFecha || '',
       clienteNombre: l.clienteNombre || '', tipoLeche: l.tipoLeche || '', nota: l.nota || '',
+      ...(l.precioBase != null ? { precioBase: l.precioBase, syrups: l.syrups || [], recargo: l.recargo || 0 } : {}),   // v3.8.0
       ...fotoProductoCaja(l.id) // v2.3.0: la foto de la venta
     })),
     subtotal, descuento, total,
@@ -2691,7 +2745,7 @@ window.imprimirComanda = async function(venta) {
   document.getElementById('cmdSucursal').textContent = suc;
   document.getElementById('cmdFecha').textContent = fecha;
   document.getElementById('cmdLineas').innerHTML = lineas.map(l => {
-    const extra = [l.clienteNombre, l.tipoLeche, l.nota].filter(Boolean).join(' · ');
+    const extra = [l.clienteNombre, ...textoExtras(l), l.nota].filter(Boolean).join(' · ');
     return `${l.nombre} x${l.cantidad} ........ $${parseInt(l.total).toLocaleString('es-CL')}` +
       (extra ? `<br/><span style="font-size:11px;color:#555">&nbsp;&nbsp;${extra}</span>` : '');
   }).join('<br/>');
@@ -2742,7 +2796,7 @@ async function imprimirConQZ({ suc, fecha, lineas, total, medio }) {
     cmd += '--------------------------------\n';
     lineas.forEach(l => {
       cmd += `${l.nombre} x${l.cantidad} ........ $${parseInt(l.total).toLocaleString('es-CL')}\n`;
-      const extra = [l.clienteNombre, l.tipoLeche, l.nota].filter(Boolean).join(' - ');
+      const extra = [l.clienteNombre, ...textoExtras(l), l.nota].filter(Boolean).join(' - ');
       if (extra) cmd += `  * ${extra}\n`;
     });
     cmd += '--------------------------------\n';

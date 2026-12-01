@@ -616,3 +616,14 @@ input:checked + .toggle-slider:before { transform: translateX(16px); }
 .vuelto-res.ok b { font-size: 26px; color: #2B5A3E; }
 .vuelto-res.falta { color: #82381F; }
 .vuelto-res.falta b { font-size: 20px; }
+
+/* v3.8.0 · Café: leche y syrups bajo la línea del pedido (mismo estilo que los botones de productos) */
+.opc-cafe-wrap { margin: 8px 0 2px; }
+.opc-titulo { font-size: 11px; color: #888; margin: 6px 0 4px; }
+.opc-fila { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px; }
+.opc-cafe { background: white; border: 1.5px solid #e0e0e0; border-radius: 8px; padding: 8px 5px; font-size: 12px; font-weight: 700; color: #333; cursor: pointer; line-height: 1.2; transition: all 0.15s; }
+.opc-cafe:active { transform: scale(0.97); }
+.opc-cafe.activo { background: #E4EEF8; border-color: #1F3F78; color: #1F3F78; }
+.opc-recargo { display: block; font-size: 10px; font-weight: 600; color: #888; margin-top: 2px; }
+.opc-cafe.activo .opc-recargo { color: #1F3F78; }
+.opc-detalle { color: #999; font-size: 10px; }
