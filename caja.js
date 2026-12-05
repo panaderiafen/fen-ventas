@@ -1,4 +1,5 @@
-// fën caja v3.8.0 · código
+// fën caja v3.8.1 · código
+// v3.8.1: el cierre automático de medianoche solo cierra cajas de días anteriores (antes podía cerrar la caja recién abierta si el equipo despertaba en la mañana); si la caja abierta aparece cerrada, se avisa y se vuelve a "Abrir caja"
 // v3.8.0: al vender un café, botones de leche (la vegetal con recargo) y de syrups (con recargo) bajo la línea del pedido, en vez
 //         del selector de leche. Cada toque a un café abre su propia línea. Lo elegido sale en la comanda y se guarda en la venta.
 //         Todo viene de config/tiposLeche (la misma lectura de siempre), que arma Sistema Fën v0.140.0.
@@ -3470,6 +3471,17 @@ window.confirmarAnularMov = async function () {
 // ═══════════════════════════
 let _oyentesCaja = [];
 function dejarDeEscucharCaja() { _oyentesCaja.forEach(f => { try { f(); } catch (e) {} }); _oyentesCaja = []; }
+// v3.8.1 · Si la caja abierta en este equipo aparece cerrada, se avisa y se vuelve a "Abrir caja" (no se registran ventas en una caja cerrada)
+function cajaCerradaAfuera(d) {
+  dejarDeEscucharCaja();
+  cajaId = null;
+  _cajaArqueo = null;
+  document.getElementById('cardAbrirCaja').classList.remove('hidden');
+  document.getElementById('cardCajaAbierta').classList.add('hidden');
+  const quien = d.cierreAutomatico ? 'automáticamente' : 'desde otro equipo o desde Sistema Fën';
+  showToast('Esta caja se cerró ' + quien + '. Para seguir vendiendo, abra una caja nueva (Caja → Abrir caja).', 'error');
+  try { alert('La caja de este turno se cerró ' + quien + '.\n\nPara seguir vendiendo, abra una caja nueva en Caja → Abrir caja. Avise a la administración para que revise el cierre.'); } catch (e) {}
+}
 function escucharCaja(id) {
   dejarDeEscucharCaja();
   if (!id) return;
@@ -3477,6 +3489,8 @@ function escucharCaja(id) {
   _oyentesCaja.push(onSnapshot(doc(db, 'cajas', id), sn => {
     if (!sn.exists() || id !== cajaId) return;
     const d = sn.data(), m = movsDeCaja(d), n = m.nIngresos + m.nRetiros;
+    // v3.8.1 · La caja se cerró en otro lado (otro equipo, Sistema Fën o un cierre automático): aquí no se sigue vendiendo en ella
+    if (d.estado === 'cerrada') { cajaCerradaAfuera(d); return; }
     pintarArqueo(d);
     if (nMovs !== null && n !== nMovs) cargarMovsCaja();   // los movimientos se leen solo si cambiaron
     nMovs = n;
@@ -3983,21 +3997,17 @@ async function programarRespaldoMedianoche() {
   setTimeout(async () => {
     try {
       // Exportar cajas no exportadas (rotación eliminada - ahora es por fechas dinámicas)
+      // v3.8.1 · Solo las cajas de un DÍA ANTERIOR que siguen abiertas. Antes se buscaban las abiertas "de hoy" calculado
+      // al disparar: si el equipo estaba suspendido, el aviso llegaba en la mañana y cerraba la caja recién abierta
+      // (5 dic 2026, Barros: se cerró sola a las 08:1x y siguió vendiendo en una caja cerrada).
       const hoy = fechaLocalHoy();
-      const tsDesde = Timestamp.fromDate(new Date(hoy + 'T00:00:00'));
-      const tsHasta = Timestamp.fromDate(new Date(hoy + 'T23:59:59'));
-
-      const cajasSnap = await getDocs(
-        query(collection(db, 'cajas'),
-          where('apertura', '>=', tsDesde),
-          where('apertura', '<=', tsHasta)
-        )
-      );
+      const cajasSnap = await getDocs(query(collection(db, 'cajas'), where('estado', '==', 'abierta')));
 
       for (const cajaDoc of cajasSnap.docs) {
         const data = cajaDoc.data();
+        const diaCaja = normalizarFechaCaja(data.fecha) || '';
         // v2.3.0: la caja que sigue abierta se cierra y queda con su resumen (ya no se exporta a la planilla)
-        if (data.estado !== 'cerrada') {
+        if (data.estado === 'abierta' && diaCaja && diaCaja < hoy) {
           await updateDoc(doc(db, 'cajas', cajaDoc.id), {
             estado: 'cerrada',
             cierre: Timestamp.now(),
